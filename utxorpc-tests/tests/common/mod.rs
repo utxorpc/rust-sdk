@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use cryptoxide::hashing::sha2::Sha512;
 use pallas_addresses::{Address, Network, PaymentKeyHash, ShelleyAddress, StakeKeyHash};
 use pallas_codec::minicbor::to_vec;
-use pallas_codec::utils::{NonEmptyKeyValuePairs, Nullable};
+use pallas_codec::utils::Nullable;
 use pallas_crypto::{
     hash::{Hash, Hasher},
     key::ed25519,
@@ -10,7 +14,6 @@ use pallas_primitives::conway::{
     TransactionInput, TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
 };
 use pallas_primitives::Fragment;
-use pallas_wallet::hd::Bip32PrivateKey;
 use utxorpc::*;
 
 type Result<T> = utxorpc::Result<T>;
@@ -53,22 +56,32 @@ pub fn derive_address_from_mnemonic(mnemonic: &str) -> Result<String> {
         .map_err(|e| Error::ParseError(format!("Address encoding error: {:?}", e)))
 }
 
-fn derive_key_from_mnemonic(mnemonic: &str, role: u32) -> Result<Bip32PrivateKey> {
-    let xprv = Bip32PrivateKey::from_bip39_mnenomic(mnemonic.to_string(), String::new())
-        .map_err(|e| Error::ParseError(format!("Invalid mnemonic: {:?}", e)))?;
+fn derive_key_from_mnemonic(mnemonic: &str, role: u32) -> Result<ed25519_bip32::XPrv> {
+    let mnemonic = bip39::Mnemonic::parse(mnemonic)
+        .map_err(|e| Error::ParseError(format!("mnemonic encoding error: {:?}", e)))?;
+    let password = "";
+    let entropy = mnemonic.to_entropy();
 
+    let mut pbkdf2_result = [0; ed25519_bip32::XPRV_SIZE];
+
+    const ITER: u32 = 4096; // TODO: BIP39 says 2048, CML uses 4096?
+
+    cryptoxide::pbkdf2::pbkdf2::<Sha512>(password.as_bytes(), &entropy, ITER, &mut pbkdf2_result);
+    let xprv = ed25519_bip32::XPrv::normalize_bytes_force3rd(pbkdf2_result);
+
+    let scheme = ed25519_bip32::DerivationScheme::V2;
     Ok(xprv
-        .derive(PURPOSE | HARDENED)
-        .derive(COIN_TYPE | HARDENED)
-        .derive(ACCOUNT | HARDENED)
-        .derive(role)
-        .derive(INDEX))
+        .derive(scheme, PURPOSE | HARDENED)
+        .derive(scheme, COIN_TYPE | HARDENED)
+        .derive(scheme, ACCOUNT | HARDENED)
+        .derive(scheme, role)
+        .derive(scheme, INDEX))
 }
 
 #[allow(dead_code)]
 pub fn derive_payment_signing_key_from_mnemonic(mnemonic: &str) -> Result<ed25519::SecretKey> {
     let payment_key = derive_key_from_mnemonic(mnemonic, ROLE_EXTERNAL)?;
-    let extended_key_bytes = payment_key.as_bytes();
+    let extended_key_bytes = payment_key.as_ref();
     let mut key_bytes = [0u8; 32];
     key_bytes.copy_from_slice(&extended_key_bytes[..32]);
     Ok(ed25519::SecretKey::from(key_bytes))
@@ -77,7 +90,7 @@ pub fn derive_payment_signing_key_from_mnemonic(mnemonic: &str) -> Result<ed2551
 #[allow(dead_code)]
 pub fn derive_stake_signing_key_from_mnemonic(mnemonic: &str) -> Result<ed25519::SecretKey> {
     let stake_key = derive_key_from_mnemonic(mnemonic, ROLE_STAKE)?;
-    let private_key_bytes = stake_key.as_bytes();
+    let private_key_bytes = stake_key.as_ref();
     let mut key_bytes = [0u8; 32];
     key_bytes.copy_from_slice(&private_key_bytes[..32]);
     Ok(ed25519::SecretKey::from(key_bytes))
@@ -133,14 +146,19 @@ pub async fn fetch_utxos_from_utxorpc(
             let tx_hash = hex::encode(&tx_ref.hash);
             let output_index = tx_ref.index;
 
-            let lovelace_amount = parsed.coin;
+            let lovelace_amount = parsed.coin.and_then(decode_bigint_to_u64).unwrap();
 
             let mut assets = Vec::new();
             for asset_group in parsed.assets {
                 let policy_id = hex::encode(&asset_group.policy_id);
                 for asset in asset_group.assets {
                     let asset_name = hex::encode(&asset.name);
-                    let asset_amount = asset.output_coin;
+                    let asset_amount = match asset.quantity.unwrap() {
+                        spec::cardano::asset::Quantity::OutputCoin(i) => {
+                            decode_bigint_to_u64(i).unwrap()
+                        }
+                        _ => panic!("unexpected mint_coin"),
+                    };
                     assets.push((policy_id.clone(), asset_name, asset_amount));
                 }
             }
@@ -150,6 +168,13 @@ pub async fn fetch_utxos_from_utxorpc(
     }
 
     Ok(result)
+}
+
+fn decode_bigint_to_u64(value: spec::cardano::BigInt) -> Option<u64> {
+    match value.big_int? {
+        spec::cardano::big_int::BigInt::Int(i) => i.try_into().ok(),
+        _ => None,
+    }
 }
 
 async fn build_transaction_with_utxo(
@@ -197,13 +222,13 @@ async fn build_transaction_with_utxo(
                 .map_err(|e| Error::ParseError(format!("Invalid asset name: {:?}", e)))?,
         );
 
-        // Create NonEmptyKeyValuePairs for assets
-        let asset_map = vec![(asset_name, PositiveCoin::try_from(amt).unwrap())];
-        let assets = NonEmptyKeyValuePairs::Def(asset_map);
+        // Create assets
+        let mut assets = BTreeMap::new();
+        assets.insert(asset_name, PositiveCoin::try_from(amt).unwrap());
 
-        // Create NonEmptyKeyValuePairs for multiasset
-        let multiasset_map = vec![(policy, assets)];
-        let multiasset = NonEmptyKeyValuePairs::Def(multiasset_map);
+        // Create multiasset
+        let mut multiasset = BTreeMap::new();
+        multiasset.insert(policy, assets);
 
         output_value = Value::Multiasset(amount, multiasset);
     }
@@ -216,7 +241,7 @@ async fn build_transaction_with_utxo(
         script_ref: None,
     };
 
-    let tx_output = TransactionOutput::PostAlonzo(post_alonzo_output);
+    let tx_output = TransactionOutput::PostAlonzo(post_alonzo_output.into());
 
     // Create change output
     let fee = 200_000u64;
@@ -264,37 +289,22 @@ async fn build_transaction_with_utxo(
             Value::Coin(change_amount)
         } else {
             // Build multiasset for change
-            let mut asset_groups: std::collections::HashMap<
-                String,
-                Vec<(AssetName, PositiveCoin)>,
-            > = std::collections::HashMap::new();
+            let mut multiassets = BTreeMap::new();
 
             for (policy, name, amount) in remaining_assets {
+                let policy = PolicyId::from_str(&policy).unwrap();
                 let asset_name = AssetName::from(hex::decode(&name).unwrap_or_default());
                 let coin = PositiveCoin::try_from(amount).unwrap();
-                asset_groups
+                multiassets
                     .entry(policy)
-                    .or_insert_with(Vec::new)
-                    .push((asset_name, coin));
+                    .or_insert_with(BTreeMap::new)
+                    .insert(asset_name, coin);
             }
 
-            let mut multiasset_vec = vec![];
-            for (policy_hex, assets) in asset_groups {
-                let policy_bytes = hex::decode(&policy_hex).unwrap_or_default();
-                if policy_bytes.len() == 28 {
-                    let mut policy_id_bytes = [0u8; 28];
-                    policy_id_bytes.copy_from_slice(&policy_bytes);
-                    let policy = PolicyId::from(policy_id_bytes);
-                    let assets_pairs = NonEmptyKeyValuePairs::Def(assets);
-                    multiasset_vec.push((policy, assets_pairs));
-                }
-            }
-
-            if multiasset_vec.is_empty() {
+            if multiassets.is_empty() {
                 Value::Coin(change_amount)
             } else {
-                let multiasset = NonEmptyKeyValuePairs::Def(multiasset_vec);
-                Value::Multiasset(change_amount, multiasset)
+                Value::Multiasset(change_amount, multiassets)
             }
         };
 
@@ -304,7 +314,7 @@ async fn build_transaction_with_utxo(
             datum_option: None,
             script_ref: None,
         };
-        Some(TransactionOutput::PostAlonzo(change_post_alonzo))
+        Some(TransactionOutput::PostAlonzo(change_post_alonzo.into()))
     } else {
         None
     };
@@ -365,8 +375,8 @@ async fn build_transaction_with_utxo(
 
     // Create the final transaction
     let tx = Tx {
-        transaction_body: tx_body,
-        transaction_witness_set: witness_set,
+        transaction_body: tx_body.into(),
+        transaction_witness_set: witness_set.into(),
         auxiliary_data: Nullable::Null,
         success: true,
     };

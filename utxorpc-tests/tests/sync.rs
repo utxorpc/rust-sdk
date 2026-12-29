@@ -25,6 +25,7 @@ async fn follow_tip() {
             .unwrap()
             .into(),
         height: 3399486,
+        timestamp: 1751869080000,
     }];
 
     let mut tip = client.follow_tip(intersect).await.unwrap();
@@ -84,6 +85,7 @@ async fn fetch_block() {
             .unwrap()
             .into(),
         height: 3399486,
+        timestamp: 1751869080000,
     };
 
     let blocks = client.fetch_block(vec![block_ref]).await.unwrap();
@@ -112,6 +114,7 @@ async fn dump_history() {
             .unwrap()
             .into(),
         height: 3399486,
+        timestamp: 1751869080000,
     };
 
     let history = client.dump_history(Some(start_ref), 1).await.unwrap();
